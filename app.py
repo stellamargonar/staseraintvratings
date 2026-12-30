@@ -6,7 +6,8 @@ from flask import Flask, request
 import settings
 
 from telebot.db import DBHelper
-from telebot.show import get_today_shows, init_db_command, refresh_today_shows
+from telebot.show import GuideUnavailableError, get_today_shows, init_db_command, refresh_today_shows
+
 
 def init_app(app):
     app.teardown_appcontext(DBHelper.close_db)
@@ -28,30 +29,31 @@ Oppure /programmazione per avere una lista dei programmi, ordinata per canale.
                            reply_parameters=telegram.ReplyParameters(message_id=msg_id))
 
 
-async def do_best_shows(bot, chat_id):
-    shows = get_today_shows()
-    shows.sort(key=lambda x: -x.float_rating)
-    text = "\n".join([
-        show.to_message()
-        for show in shows
-    ])
+async def send_show_list(bot, chat_id, shows):
+    text = "\n".join(show.to_message() for show in shows).strip()
+    if not text:
+        await bot.send_message(chat_id=chat_id, text="Non ho trovato programmi per stasera.")
+        return
     await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+
+
+async def do_best_shows(bot, chat_id):
+    shows = sorted(get_today_shows(), key=lambda show: show.float_rating, reverse=True)
+    await send_show_list(bot, chat_id, shows)
 
 
 async def do_shows(bot, chat_id):
-    text = "\n".join([
-        show.to_message()
-        for show in get_today_shows()
-    ])
-    await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+    await send_show_list(bot, chat_id, get_today_shows())
 
 
 async def do_top_n(bot, chat_id, n):
-    shows = get_today_shows()
-    shows.sort(key=lambda x: -x.float_rating)
-    for show in shows[:n]:
-        if show.is_movie():
-            await bot.send_message(chat_id=chat_id, text=show.to_message(), parse_mode="HTML")
+    movies = sorted((show for show in get_today_shows() if show.is_movie()),
+                    key=lambda show: show.float_rating, reverse=True)
+    if not movies:
+        await bot.send_message(chat_id=chat_id, text="Non ho trovato film per stasera.")
+        return
+    for movie in movies[:n]:
+        await bot.send_message(chat_id=chat_id, text=movie.to_message(), parse_mode="HTML")
 
 
 async def do_report_monitoring(bot, chat_id):
@@ -79,13 +81,16 @@ async def handle_message(bot, message):
             await do_top_n(bot, chat_id, 3)
 
         elif text == f"/refresh {settings.ADMIN_SECRET}":
-            refresh_today_shows()
             do_monitoring = False
+            refresh_today_shows()
 
         elif text == f"/report {settings.ADMIN_SECRET}":
             await do_report_monitoring(bot, chat_id)
             do_monitoring = False
 
+    except GuideUnavailableError:
+        await bot.send_message(chat_id=chat_id,
+                               text="La guida TV al momento non è disponibile. Riprova più tardi.")
     except Exception:
         await bot.send_message(chat_id=chat_id, text="😔 Mi dispiace, si è verificato un errore. Riprova più tardi.")
         print_exc()

@@ -21,6 +21,10 @@ REQUEST_TIMEOUT = 8
 logger = logging.getLogger(__name__)
 
 
+class GuideUnavailableError(RuntimeError):
+    """The TV guide could not provide any programmes."""
+
+
 class Show:
     def __init__(self, title: str, genre: str,
                  channel: str,
@@ -130,7 +134,7 @@ class ShowHelper:
                 shows.append(show)
 
         if not shows:
-            raise RuntimeError("Nessun programma trovato nella guida Stasera in TV")
+            raise GuideUnavailableError("Nessun programma trovato nella guida Stasera in TV")
         return shows
 
     @staticmethod

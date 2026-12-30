@@ -1,7 +1,8 @@
-import json
+import logging
 import re
+from html import escape
 from json import JSONDecoder, JSONEncoder
-from typing import Optional, List
+from typing import Optional
 from urllib import parse
 
 import click
@@ -15,10 +16,9 @@ from telebot.db import DBHelper
 BASE_URL = "https://www.staseraintv.com/"
 READ_URLS = [BASE_URL, BASE_URL + "index2.html", BASE_URL + "index3.html"]
 
-BOX_ARGS = ("div", {"class": "singlechprevbox"})
-CHANNEL_ARGS = ("div", {"class": "listingprevbox"})
-TITLE_ARGS = ("span",)
-TIME_ARGS = ("big",)
+IMDB_SUGGESTION_URL = "https://v3.sg.media-imdb.com/suggestion/x/"
+REQUEST_TIMEOUT = 8
+logger = logging.getLogger(__name__)
 
 
 class Show:
@@ -33,7 +33,6 @@ class Show:
         self.genre = genre
         self.imdb_id = imdb_id
         self.rating = rating
-        self.search_keys = []
 
     def is_movie(self):
         return self.genre == "Film"
@@ -76,10 +75,10 @@ class Show:
             except ValueError:
                 pass
 
-        title_str = self.title
+        title_str = escape(self.title)
         if self.imdb_id:
-            title_str = f'<a href="https://www.imdb.com/title/{self.imdb_id}">{self.title}</a>'
-        return f"{self.channel} {self.time}\n" \
+            title_str = f'<a href="https://www.imdb.com/title/{escape(self.imdb_id)}">{title_str}</a>'
+        return f"{escape(self.channel)} {escape(self.time)}\n" \
                + f"{self.icon} <b>{title_str}</b>" \
                + (f"\n{rating_str}\n" if rating_str else "\n")
 
@@ -114,127 +113,114 @@ class ShowHelper:
     def get_shows_from_web(cls):
         shows = []
         for url in READ_URLS:
-            response = requests.get(url)
-            if response.status_code != 200:
+            response = cls._fetch(url)
+            if response is None:
                 continue
-            soup = BeautifulSoup(response.text, "html.parser")
-            for element in soup.find_all(*BOX_ARGS):
-                raw_title = cls._get_text_or_empty(element.find(*TITLE_ARGS))
-                if not raw_title:
-                    continue
-
-                show = Show(
-                    title=cls._clean_title(raw_title),
-                    channel=cls._get_channel(element),
-                    genre=cls._get_genre(raw_title),
-                    time=cls._get_time(element),
-                )
-
+            page_shows = list(cls._parse_listings(response.content, url))
+            if not page_shows:
+                logger.warning("Nessun programma trovato su %s", url)
+            for show, details_url in page_shows:
                 if show.is_movie():
-                    show.search_keys = cls._get_search_key(show, element)
-                    show.imdb_id = cls._get_imdb_id(show)
+                    original_title, year = cls._get_movie_metadata(details_url)
+                    titles = [original_title] if original_title else []
+                    if not original_title or original_title.casefold() != show.title.casefold():
+                        titles.append(show.title)
+                    show.imdb_id = cls._get_imdb_id(titles, year)
                     show.rating = cls._get_rating(show)
-
                 shows.append(show)
 
+        if not shows:
+            raise RuntimeError("Nessun programma trovato nella guida Stasera in TV")
         return shows
+
+    @staticmethod
+    def _parse_listings(html, page_url):
+        soup = BeautifulSoup(html, "html.parser")
+        for card in soup.select("article.sitv-card"):
+            heading = card.select_one(".sitv-feature h3")
+            channel = card.select_one(".sitv-card-top a.stb1")
+            start = card.select_one(".sitv-start")
+            if not all((heading, channel, start)):
+                continue
+
+            raw_title = heading.get_text(" ", strip=True)
+            name = channel.get_text(" ", strip=True)
+            time = start.get_text(" ", strip=True)
+            if not all((raw_title, name, time)):
+                continue
+            # Only the final parenthesis is the genre; earlier ones are part of the title.
+            match = re.fullmatch(r"(.+?)\s*\(([^()]*)\)", raw_title)
+            title, genre = (value.strip() for value in match.groups()) if match else (raw_title, "")
+            link = card.select_one(".sitv-description a[href]") or card.select_one(".sitv-thumb a[href]")
+            details_url = parse.urljoin(page_url, link["href"]) if link else None
+            yield Show(title=title, genre=genre, channel=name, time=time), details_url
+
+    @staticmethod
+    def _fetch(url, **kwargs):
+        try:
+            response = requests.get(url, timeout=REQUEST_TIMEOUT, **kwargs)
+        except requests.RequestException:
+            logger.warning("Richiesta non riuscita: %s", url)
+            return None
+        if response.status_code != 200:
+            logger.warning("HTTP %s: %s", response.status_code, url)
+            return None
+        return response
+
+    @classmethod
+    def _fetch_json(cls, url, **kwargs):
+        response = cls._fetch(url, **kwargs)
+        if response is not None:
+            try:
+                data = response.json()
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+        return {}
+
+    @classmethod
+    def _get_movie_metadata(cls, details_url):
+        response = cls._fetch(details_url) if details_url else None
+        if response is None:
+            return None, None
+
+        soup = BeautifulSoup(response.content, "html.parser")
+        fields = {}
+        for item in soup.select(".schedatavbox li"):
+            label, _, value = item.get_text(" ", strip=True).partition(":")
+            fields[label.strip().casefold()] = value.strip()
+        year = re.match(r"\d{4}\b", fields.get("anno", ""))
+        return fields.get("titolo originale") or None, int(year.group()) if year else None
+
+    @classmethod
+    def _get_imdb_id(cls, titles, year) -> Optional[str]:
+        nearby_match = None
+        for title in titles:
+            query = f"{title} {year}" if year else title
+            url = IMDB_SUGGESTION_URL + parse.quote(query, safe="") + ".json"
+            for candidate in cls._fetch_json(url).get("d") or []:
+                imdb_id = candidate.get("id", "")
+                if candidate.get("qid") not in {"movie", "tvMovie"} or not re.fullmatch(r"tt\d+", imdb_id):
+                    continue
+                candidate_year = candidate.get("y")
+                if year is None or candidate_year == year:
+                    return imdb_id
+                if nearby_match is None and candidate_year in (year - 1, year + 1):
+                    nearby_match = imdb_id
+        return nearby_match
 
     @classmethod
     def _get_rating(cls, show: Show):
-        if not show.imdb_id:
+        if not show.imdb_id or not settings.OMDB_API_KEY:
             return None
-
-        url = f"http://www.omdbapi.com/?apikey={settings.OMDB_API_KEY}&i={show.imdb_id}"
-        response = requests.get(url)
-        if response.status_code != 200:
-            return None
-        try:
-            for rating in response.json().get("Ratings", []):
-                if rating["Source"] == "Internet Movie Database":
-                    return rating["Value"].split("/")[0].strip()
-        except Exception:
-            return None
-
-    @classmethod
-    def _clean_title(cls, title):
-        return re.sub(r"\(.+\)", "", title).strip()
-
-    @classmethod
-    def _get_time(cls, box):
-        return cls._get_text_or_empty(box.find(*TIME_ARGS)).strip()
-
-    @classmethod
-    def _get_genre(cls, title):
-        match = re.search(r"\((.+)\)", title)
-        if match:
-            return match.group(1).strip()
-        return ""
-
-    @classmethod
-    def _get_channel(cls, box):
-        full_text = cls._get_text_or_empty(box.find(*CHANNEL_ARGS))
-        return full_text.strip().split("   ")[0].strip()
-
-    @classmethod
-    def _get_details_page(cls, element):
-        for link in element.find_all("a"):
-            if link.text.strip() == "[continua]":
-                return parse.urljoin(BASE_URL, link["href"])
-        return None
-
-    @classmethod
-    def _get_search_key(cls, show: Show, element) -> List[str]:
-        details_page_url = cls._get_details_page(element)
-        if not details_page_url:
-            return [show.title]
-
-        response = requests.get(details_page_url)
-        if response.status_code != 200:
-            return [show.title]
-
-        soup = BeautifulSoup(response.text, "html.parser")
-        details_list = soup.find("div", {"class": "schedatavbox"}).find_all("li")
-
-        year = None
-        original_title = None
-        for item in details_list:
-            if "anno:" in item.text.lower():
-                year = item.text.lower().split("anno:")[1].strip()
-            if "titolo originale:" in item.text.lower():
-                original_title = item.text.lower().split("titolo originale:")[1].strip()
-
-        try:
-            year_int = int(year)
-            years = [year_int, year_int - 1, year_int + 1]
-        except ValueError:
-            years = [year]
-
-        return [
-            f"{show.title} {y}"
-            for y in years
-        ]
-
-    @classmethod
-    def _get_imdb_id(cls, show: Show) -> Optional[str]:
-        for search_key in show.search_keys:
-            if not search_key:
-                continue
-
-            url = f"https://sg.media-imdb.com/suggests/{search_key.lower()[0]}/{parse.quote(search_key)}.json"
-            response = requests.get(url)
-            if response.status_code != 200:
-                continue
-
-            try:
-                data = json.loads(re.search(r"\((.+)\)", response.text).group(1))
-                if data.get("d", []):
-                    return data["d"][0]["id"]
-            except Exception:
-                continue
-
-    @classmethod
-    def _get_text_or_empty(cls, element):
-        return element.text if element else ""
+        data = cls._fetch_json("https://www.omdbapi.com/", params={
+            "apikey": settings.OMDB_API_KEY,
+            "i": show.imdb_id,
+        })
+        rating = data.get("imdbRating", "")
+        if isinstance(rating, str) and re.fullmatch(r"\d+(?:\.\d+)?", rating):
+            return rating
 
 
 def get_today_shows():
